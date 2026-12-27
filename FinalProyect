@@ -1,0 +1,1863 @@
+
+# ARCHIVO: main.py
+
+#!/usr/bin/env python3
+"""Banco UV - menú principal (ADA, Universidad del Valle).
+
+    python main.py          # menú interactivo
+    python main.py --demo   # sesión guionada (genera salida/salida_consola.txt)
+"""
+import argparse
+import math
+import shutil
+import sqlite3
+import sys
+import tempfile
+from itertools import islice
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parent
+sys.path.insert(0, str(RAIZ))          # permite ejecutar desde cualquier carpeta
+
+import exportar                                                     # noqa: E402
+import experimentos                                                 # noqa: E402
+from busquedas import (busqueda_binaria, busqueda_binaria_recursiva,   # noqa: E402
+                       techo_pasos_binaria)
+from db.crear_bd import N_CLIENTES_INICIAL, RUTA_BD, crear_bd       # noqa: E402
+from lista_doble import ListaDoble                                  # noqa: E402
+from merge_sort import Contador, clave_nombre, clave_saldo, merge_sort  # noqa: E402
+from modelos import (TIPOS_CUENTA, es_documento_valido, formatear_pesos,  # noqa: E402
+                     normalizar_documento)
+from repositorio import ErrorBanco, Repositorio                     # noqa: E402
+
+SALIDA = RAIZ / "salida"
+
+
+class SalirApp(Exception):
+    """Fin de la entrada (Ctrl+D / Ctrl+Z) o cierre pedido por el usuario."""
+
+
+def _rel(ruta):
+    try:
+        return str(Path(ruta).resolve().relative_to(RAIZ)).replace("\\", "/")
+    except ValueError:
+        return str(ruta)
+
+
+class AppBanco:
+    def __init__(self, ruta_bd=RUTA_BD, dir_salida=SALIDA, entrada=input, salida=print):
+        self.ruta_bd = Path(ruta_bd)
+        self.dir_salida = Path(dir_salida)
+        self._entrada = entrada
+        self.p = salida
+        self.menu_compacto_tras_primera = False
+        if not self.ruta_bd.exists():
+            self.p(f"No existe {self.ruta_bd.name}: se crea con el esquema y los datos iniciales...")
+            crear_bd(self.ruta_bd)
+        self.repo = Repositorio(self.ruta_bd)
+        self.lista = None
+        self.cargar_lista()
+        self.acciones = {
+            "1": self.op_regenerar, "2": self.op_alta_cliente, "3": self.op_alta_cuenta,
+            "4": self.op_baja_cliente, "5": self.op_baja_cuenta,
+            "6": lambda: self._recorrer(True), "7": lambda: self._recorrer(False),
+            "8": self.op_consultar, "9": self.op_busqueda_lineal,
+            "10": self.op_busqueda_binaria, "11": self.op_comparar,
+            "12": self.op_ordenar_clientes, "13": self.op_ordenar_cuentas,
+            "14": lambda: self._movimiento("DEPOSITO"),
+            "15": lambda: self._movimiento("RETIRO"), "16": self.op_historial,
+        }
+
+    def cerrar(self):
+        self.repo.cerrar()
+
+    # ------------------------------------------------------------ entrada
+    def leer(self, prompt):
+        try:
+            return self._entrada(prompt).strip()
+        except EOFError:
+            raise SalirApp()
+
+    def pedir_confirmacion(self, mensaje):
+        """Exige una respuesta explícita: s/si o n/no. Cualquier otra se vuelve a preguntar."""
+        while True:
+            r = self.leer(f"{mensaje} (s/n): ").lower()
+            if r in ("s", "si", "sí"):
+                return True
+            if r in ("n", "no"):
+                return False
+            self.p("Respuesta no válida: escriba 's' para confirmar o 'n' para cancelar.")
+
+    def pedir_entero(self, prompt, minimo=None, maximo=None, defecto=None):
+        while True:
+            t = self.leer(prompt)
+            if t == "" and defecto is not None:
+                return defecto
+            try:
+                v = int(t.replace(".", "").replace(",", ""))
+            except ValueError:
+                self.p("Escriba un número entero.")
+                continue
+            if (minimo is not None and v < minimo) or (maximo is not None and v > maximo):
+                rango = f"entre {minimo} y {maximo}" if maximo is not None else f">= {minimo}"
+                self.p(f"Valor fuera de rango (debe ser {rango}).")
+                continue
+            return v
+
+    def pedir_documento(self, prompt="Documento del cliente (Enter = cancelar): "):
+        d = normalizar_documento(self.leer(prompt))
+        if not d:
+            self.p("Operación cancelada.")
+            return None
+        return d
+
+    # ------------------------------------------------------------ utilidades
+    def cargar_lista(self):
+        self.lista = ListaDoble(self.repo.listar_clientes())
+        self.p(f"Se cargaron {len(self.lista)} clientes desde la BD en la lista doblemente enlazada.")
+
+    def mostrar_ficha(self, c):
+        self.p(f"  Cliente  : {c.nombre_completo}  (id {c.id})")
+        self.p(f"  Documento: {c.documento}")
+        self.p(f"  Teléfono : {c.telefono or '-'}")
+        self.p(f"  Correo   : {c.email or '-'}")
+        cuentas = self.repo.cuentas_de(c.id)
+        if not cuentas:
+            self.p("  Cuentas  : (sin cuentas)")
+        else:
+            self.p("  Cuentas  :")
+            for i, cu in enumerate(cuentas, start=1):
+                self.p(f"    {i}. {cu.numero}  {cu.tipo:<9} {formatear_pesos(cu.saldo):>18}")
+            self.p(f"    Saldo total: {formatear_pesos(sum(cu.saldo for cu in cuentas))}")
+        return cuentas
+
+    def elegir_cuenta(self):
+        """Pide documento, ubica al cliente con búsqueda lineal y elige una de sus cuentas."""
+        doc = self.pedir_documento()
+        if doc is None:
+            return None
+        nodo, pasos = self.lista.buscar(doc)
+        if nodo is None:
+            self.p(f"No existe un cliente con documento {doc} (búsqueda lineal: {pasos} pasos).")
+            return None
+        cliente = nodo.dato
+        cuentas = self.repo.cuentas_de(cliente.id)
+        if not cuentas:
+            self.p(f"{cliente.nombre_completo} no tiene cuentas.")
+            return None
+        self.p(f"Cliente: {cliente.nombre_completo}")
+        for i, cu in enumerate(cuentas, start=1):
+            self.p(f"  {i}. {cu.numero}  {cu.tipo:<9} {formatear_pesos(cu.saldo):>18}")
+        if len(cuentas) == 1:
+            return cliente, cuentas[0]
+        i = self.pedir_entero("Elija la cuenta (número de la lista): ", 1, len(cuentas))
+        return cliente, cuentas[i - 1]
+
+    # ------------------------------------------------------------------ menú
+    MENU = """\
+==================== BANCO UV ====================
+ BASE DE DATOS (SQLite)
+   1. Regenerar BD (esquema + N clientes)
+   2. Alta de cliente (registro + nodo de la lista)
+   3. Alta de cuenta para un cliente
+   4. Baja de cliente (con confirmación)
+   5. Baja de cuenta (con confirmación)
+ LISTA DOBLEMENTE ENLAZADA
+   6. Recorrer adelante (cabeza -> cola)
+   7. Recorrer atrás (cola -> cabeza)
+   8. Consultar cliente y saldos de sus cuentas
+ BÚSQUEDAS (cuentan pasos)
+   9. Búsqueda lineal por documento
+  10. Búsqueda binaria (documentos o números de cuenta)
+  11. Comparar pasos vs n vs log2(n)
+ ORDENAMIENTO (Merge Sort propio + CSV)
+  12. Ordenar clientes por apellido y nombre
+  13. Ordenar cuentas por saldo (mayor a menor)
+ EXTRA (+1): DEPÓSITO / RETIRO
+  14. Depósito      15. Retiro      16. Historial
+   0. Salir
+=================================================="""
+
+    def mostrar_menu(self, primera):
+        if primera or not self.menu_compacto_tras_primera:
+            self.p("\n" + self.MENU)
+        else:
+            self.p("\n-------- Menú: 1-16 operaciones, 0 salir --------")
+
+    def ejecutar(self):
+        primera = True
+        while True:
+            self.mostrar_menu(primera)
+            primera = False
+            op = self.leer("Seleccione una opción: ")
+            if op == "0":
+                self.p("¡Hasta pronto!")
+                return
+            accion = self.acciones.get(op)
+            if accion is None:
+                self.p("Opción no válida. Elija un número del menú.")
+                continue
+            try:
+                accion()
+            except ErrorBanco as e:
+                self.p(f"[ERROR] {e}")
+            except sqlite3.Error as e:
+                self.p(f"[ERROR de base de datos] {e}")
+
+    # ------------------------------------------------------- módulo A / B
+    def op_regenerar(self):
+        n = self.pedir_entero(f"¿Cuántos clientes generar? (mínimo 50) [{N_CLIENTES_INICIAL}]: ",
+                              50, 20000, defecto=N_CLIENTES_INICIAL)
+        if not self.pedir_confirmacion(
+                f"Esto BORRA todos los datos actuales y crea {n} clientes nuevos. ¿Continuar?"):
+            self.p("Regeneración cancelada: la base de datos no cambió.")
+            return
+        self.repo.cerrar()
+        try:
+            crear_bd(self.ruta_bd, None if n == N_CLIENTES_INICIAL else n)
+        finally:
+            self.repo = Repositorio(self.ruta_bd)
+        self.cargar_lista()
+
+    def _crear_cuenta_para(self, cliente):
+        t = self.pedir_entero("Tipo de cuenta  1) AHORROS  2) CORRIENTE: ", 1, 2)
+        saldo = self.pedir_entero("Saldo inicial en pesos [0]: ", 0, defecto=0)
+        cu = self.repo.crear_cuenta(cliente.id, TIPOS_CUENTA[t - 1], saldo)
+        self.p(f"Cuenta {cu.tipo} {cu.numero} creada con saldo {formatear_pesos(cu.saldo)}.")
+
+    def op_alta_cliente(self):
+        doc = self.pedir_documento("Documento (5-12 dígitos, Enter = cancelar): ")
+        if doc is None:
+            return
+        if not es_documento_valido(doc):
+            raise ErrorBanco("Documento inválido: use de 5 a 12 dígitos, sin cero inicial.")
+        nodo, pasos = self.lista.buscar(doc)
+        if nodo is not None:
+            raise ErrorBanco(f"Ya existe un cliente con documento {doc} "
+                             f"(búsqueda lineal: {pasos} pasos).")
+        nombre = self.leer("Nombre: ")
+        apellido = self.leer("Apellido(s): ")
+        telefono = self.leer("Teléfono (opcional): ")
+        email = self.leer("Correo (opcional): ")
+        donde = self.leer("¿Insertar al (i)nicio o al (f)inal de la lista? [f]: ").lower()
+        cliente = self.repo.crear_cliente(doc, nombre, apellido, telefono, email)
+        if donde in ("i", "inicio"):
+            self.lista.insertar_inicio(cliente)
+            lugar = "inicio"
+        else:
+            self.lista.insertar_final(cliente)
+            lugar = "final"
+        self.p(f"Cliente creado (id {cliente.id}) e insertado al {lugar} de la lista. "
+               f"Nodos en la lista: {len(self.lista)}.")
+        if self.pedir_confirmacion("¿Abrir una cuenta para este cliente ahora?"):
+            self._crear_cuenta_para(cliente)
+
+    def op_alta_cuenta(self):
+        doc = self.pedir_documento()
+        if doc is None:
+            return
+        nodo, pasos = self.lista.buscar(doc)
+        if nodo is None:
+            self.p(f"No existe un cliente con documento {doc} (búsqueda lineal: {pasos} pasos).")
+            return
+        self.p(f"Cliente: {nodo.dato.nombre_completo}")
+        self._crear_cuenta_para(nodo.dato)
+
+    def op_baja_cliente(self):
+        doc = self.pedir_documento()
+        if doc is None:
+            return
+
+        def confirmar(c):
+            self.p("Se va a ELIMINAR de la BD y de la lista al cliente:")
+            cuentas = self.mostrar_ficha(c)
+            extra = ""
+            if cuentas:
+                total = formatear_pesos(sum(cu.saldo for cu in cuentas))
+                extra = f" y sus {len(cuentas)} cuenta(s) (saldo total {total})"
+            return self.pedir_confirmacion(f"¿Confirma la baja de {c.nombre_completo}{extra}?")
+
+        res = self.lista.eliminar(doc, confirmar,
+                                  antes_de_desenlazar=lambda c: self.repo.eliminar_cliente(c.id))
+        if res.estado == "NO_ENCONTRADO":
+            self.p(f"No existe un cliente con documento {doc} (búsqueda lineal: {res.pasos} pasos).")
+        elif res.estado == "CANCELADO":
+            self.p("Baja cancelada: no se modificó nada.")
+        else:
+            self.p(f"Cliente {res.dato.nombre_completo} eliminado (BD y lista). "
+                   f"Nodos restantes: {len(self.lista)}.")
+
+    def op_baja_cuenta(self):
+        sel = self.elegir_cuenta()
+        if sel is None:
+            return
+        cliente, cuenta = sel
+        aviso = f" con saldo {formatear_pesos(cuenta.saldo)}" if cuenta.saldo else ""
+        if self.pedir_confirmacion(f"¿Confirma eliminar la cuenta {cuenta.numero}{aviso}?"):
+            self.repo.eliminar_cuenta(cuenta.id)
+            self.p("Cuenta eliminada.")
+        else:
+            self.p("Baja cancelada: no se modificó nada.")
+
+    def _recorrer(self, adelante):
+        n = len(self.lista)
+        if n == 0:
+            self.p("La lista está vacía.")
+            return
+        k = self.pedir_entero(f"¿Cuántos clientes mostrar? [Enter = todos ({n})]: ", 1, n, defecto=n)
+        gen = self.lista.recorrer_adelante() if adelante else self.lista.recorrer_atras()
+        self.p("Recorrido ADELANTE (cabeza -> cola)" if adelante else "Recorrido ATRÁS (cola -> cabeza)")
+        self.p(f"{'pos':>4}  {'documento':>10}  {'apellido':<24}{'nombre':<12}{'teléfono':<11}")
+        for i, c in enumerate(islice(gen, k)):
+            pos = i + 1 if adelante else n - i
+            self.p(f"{pos:>4}  {c.documento:>10}  {c.apellido:<24}{c.nombre:<12}{c.telefono:<11}")
+        self.p(f"Nodos visitados: {k} de {n}.")
+
+    def op_consultar(self):
+        doc = self.pedir_documento()
+        if doc is None:
+            return
+        nodo, pasos = self.lista.buscar(doc)
+        if nodo is None:
+            self.p(f"No existe un cliente con documento {doc} (búsqueda lineal: {pasos} pasos).")
+            return
+        self.p(f"Encontrado en la posición {pasos} de la lista "
+               f"({pasos} {'paso' if pasos == 1 else 'pasos'}).")
+        self.mostrar_ficha(nodo.dato)
+
+    # ------------------------------------------------------------ módulo C
+    def op_busqueda_lineal(self):
+        doc = self.pedir_documento()
+        if doc is None:
+            return
+        n = len(self.lista)
+        nodo, pasos = self.lista.buscar(doc)
+        if nodo is None:
+            self.p(f"Documento {doc} NO encontrado tras {pasos} pasos (se recorrió toda la lista).")
+        else:
+            self.p(f"Encontrado: {nodo.dato.nombre_completo} en {pasos} pasos.")
+        self.p(f"Referencia: n = {n}; mejor caso 1 paso, peor caso n = {n} pasos, "
+               f"promedio esperado (n+1)/2 = {(n + 1) / 2:.1f}.")
+
+    def op_busqueda_binaria(self):
+        modo = self.pedir_entero("Buscar por  1) documento de cliente  2) número de cuenta: ", 1, 2)
+        cont = Contador()
+        if modo == 1:
+            clave_fn = lambda c: c.clave_documento                       # noqa: E731
+            arreglo = merge_sort(list(self.lista), key=clave_fn, contador=cont)
+            que = "documento"
+        else:
+            clave_fn = lambda c: c.clave_numero                          # noqa: E731
+            arreglo = merge_sort(self.repo.listar_cuentas_con_titular(), key=clave_fn, contador=cont)
+            que = "número de cuenta"
+        n = len(arreglo)
+        if n == 0:
+            self.p("No hay datos para buscar.")
+            return
+        self.p(f"Arreglo ordenado con Merge Sort propio: n = {n} elementos, "
+               f"{cont.comparaciones} comparaciones.")
+        texto = normalizar_documento(self.leer(f"{que.capitalize()} a buscar (Enter = cancelar): "))
+        if not texto:
+            self.p("Operación cancelada.")
+            return
+        if not (texto.isascii() and texto.isdigit()):
+            raise ErrorBanco(f"El {que} solo contiene dígitos.")
+        objetivo = int(texto)
+        idx, pasos = busqueda_binaria(arreglo, objetivo, key=clave_fn)
+        idx_r, pasos_r = busqueda_binaria_recursiva(arreglo, objetivo, key=clave_fn)
+        if idx < 0:
+            self.p(f"{que.capitalize()} {objetivo} NO encontrado.")
+        elif modo == 1:
+            self.p(f"Encontrado: {arreglo[idx].nombre_completo} (índice {idx} del arreglo ordenado).")
+        else:
+            cu = arreglo[idx]
+            self.p(f"Encontrada: cuenta {cu.tipo} de {cu.titular}, saldo {formatear_pesos(cu.saldo)} "
+                   f"(índice {idx}).")
+        self.p(f"Pasos (iterativa): {pasos}   |   (recursiva): {pasos_r}   "
+               f"|   máximo teórico floor(log2 n)+1 = {techo_pasos_binaria(n)}   "
+               f"|   log2 n = {math.log2(n):.2f}")
+        if modo == 1:
+            _, p_lin = self.lista.buscar(str(objetivo))
+            self.p(f"Para comparar, la búsqueda lineal sobre la lista necesitó {p_lin} pasos.")
+
+    def op_comparar(self):
+        self.p("Midiendo pasos (puede tardar unos segundos)...")
+        filas_b, filas_m = experimentos.experimento_completo()
+        reales = [c.clave_documento for c in self.lista]
+        if len(reales) >= 2:
+            filas_b.insert(0, experimentos.medir_busquedas(reales, etiqueta=f"{len(reales)}*"))
+        self.p("\nBÚSQUEDAS: pasos medidos vs. teoría  (LIN = lineal, BIN = binaria)")
+        for linea in experimentos.tabla_busquedas(filas_b):
+            self.p(linea)
+        self.p("  * = clientes reales de la BD. LIN prom se mide sobre todas las claves "
+               "(300 posiciones equiespaciadas si n > 300);")
+        self.p("    LIN peor = clave ausente. BIN se mide sobre TODAS las claves.")
+        self.p("\nMERGE SORT: comparaciones medidas vs. n*log2(n)")
+        for linea in experimentos.tabla_merge(filas_m):
+            self.p(linea)
+        experimentos.guardar_csv(self.dir_salida, filas_b, filas_m)
+        self.p(f"\nGuardado: {_rel(self.dir_salida / 'evidencia_busquedas.csv')} y "
+               f"{_rel(self.dir_salida / 'evidencia_mergesort.csv')}")
+
+    # ------------------------------------------------------------ módulo D
+    def op_ordenar_clientes(self):
+        n = len(self.lista)
+        if n == 0:
+            self.p("No hay clientes para ordenar.")
+            return
+        cont = Contador()
+        ordenados = merge_sort(list(self.lista), key=clave_nombre, contador=cont)
+        ruta = self.dir_salida / "clientes_ordenados.csv"
+        filas = exportar.exportar_clientes(ruta, ordenados, self.repo.resumen_por_cliente())
+        self.p("Clientes ordenados por apellido y nombre (Merge Sort propio). Primeros 10:")
+        self.p(f"{'pos':>4}  {'apellido':<24}{'nombre':<12}{'documento':>10}")
+        for pos, c in enumerate(islice(ordenados, 10), start=1):
+            self.p(f"{pos:>4}  {c.apellido:<24}{c.nombre:<12}{c.documento:>10}")
+        self.p(f"n = {n}; comparaciones = {cont.comparaciones}; n*log2(n) = {n * math.log2(n):.0f}.")
+        self.p(f"CSV generado: {_rel(ruta)} ({filas} filas).")
+
+    def op_ordenar_cuentas(self):
+        cuentas = self.repo.listar_cuentas_con_titular()
+        n = len(cuentas)
+        if n == 0:
+            self.p("No hay cuentas para ordenar.")
+            return
+        cont = Contador()
+        ordenadas = merge_sort(cuentas, key=clave_saldo, reverse=True, contador=cont)
+        ruta = self.dir_salida / "cuentas_por_saldo.csv"
+        filas = exportar.exportar_cuentas(ruta, ordenadas)
+        self.p("Cuentas ordenadas por saldo, de mayor a menor (Merge Sort propio). Top 10:")
+        self.p(f"{'pos':>4}  {'cuenta':<11}{'tipo':<10}{'saldo':>18}  titular")
+        for pos, cu in enumerate(islice(ordenadas, 10), start=1):
+            self.p(f"{pos:>4}  {cu.numero:<11}{cu.tipo:<10}{formatear_pesos(cu.saldo):>18}  {cu.titular}")
+        self.p(f"n = {n}; comparaciones = {cont.comparaciones}; n*log2(n) = {n * math.log2(n):.0f}.")
+        self.p(f"CSV generado: {_rel(ruta)} ({filas} filas).")
+
+    # -------------------------------------------------- extra: movimientos
+    def _movimiento(self, tipo):
+        sel = self.elegir_cuenta()
+        if sel is None:
+            return
+        _, cuenta = sel
+        verbo = "depositar" if tipo == "DEPOSITO" else "retirar"
+        monto = self.pedir_entero(f"Monto a {verbo} en pesos: ", 1)
+        if tipo == "DEPOSITO":
+            nuevo = self.repo.depositar(cuenta.id, monto)
+        else:
+            nuevo = self.repo.retirar(cuenta.id, monto)
+        self.p(f"{'Depósito' if tipo == 'DEPOSITO' else 'Retiro'} de {formatear_pesos(monto)} "
+               f"realizado. Nuevo saldo: {formatear_pesos(nuevo)}.")
+
+    def op_historial(self):
+        sel = self.elegir_cuenta()
+        if sel is None:
+            return
+        _, cuenta = sel
+        movs = self.repo.historial(cuenta.id)
+        if not movs:
+            self.p("La cuenta no tiene movimientos.")
+            return
+        self.p(f"Últimos movimientos de la cuenta {cuenta.numero} (más reciente primero):")
+        for m in movs:
+            self.p(f"  {m.fecha}  {m.tipo:<9}{formatear_pesos(m.monto):>16}   "
+                   f"saldo: {formatear_pesos(m.saldo_resultante)}")
+
+
+# ======================================================================= demo
+def ejecutar_demo(ruta_bd):
+    """Sesión guionada sobre una COPIA temporal de la BD (banco.db no se modifica)."""
+    registro = []
+
+    def emitir(texto=""):
+        print(texto)
+        registro.append(texto)
+
+    tmp = Path(tempfile.mkdtemp()) / "banco_demo.db"
+    shutil.copy(ruta_bd, tmp)
+    repo = Repositorio(tmp)
+    clientes = repo.listar_clientes()
+    cuentas_ej = repo.listar_cuentas_con_titular()
+    repo.cerrar()
+    doc_nuevo = "1098765432"
+    guion = (
+        ["6", "6", "7", "6", "8", clientes[30].documento,
+         "12", "13",
+         "9", clientes[44].documento, "9", "99999999",
+         "10", "1", clientes[17].documento, "10", "1", "88888888",
+         "10", "2", cuentas_ej[10].numero,
+         "11",
+         "2", doc_nuevo, "Laura", "Pérez Ríos", "3001234567", "laura.perez@example.com",
+         "i", "s", "1", "250000",
+         "8", doc_nuevo, "6", "3",
+         "4", clientes[2].documento, "n",
+         "4", clientes[2].documento, "x", "s",
+         "7", "3",
+         "14", doc_nuevo, "100000",
+         "15", doc_nuevo, "999999999",
+         "15", doc_nuevo, "50000",
+         "16", doc_nuevo,
+         "0"])
+
+    def entrada(prompt):
+        if not guion:
+            raise EOFError
+        r = guion.pop(0)
+        emitir(prompt + r)
+        return r
+
+    emitir("=== DEMO: sesión guionada sobre una copia temporal de banco.db ===")
+    app = AppBanco(tmp, SALIDA, entrada=entrada, salida=emitir)
+    app.menu_compacto_tras_primera = True
+    try:
+        app.ejecutar()
+    except SalirApp:
+        emitir("[demo] el guion terminó antes de elegir 0.")
+    finally:
+        app.cerrar()
+    if guion:
+        emitir(f"[demo] ATENCIÓN: quedaron entradas sin consumir: {guion}")
+    emitir("=== FIN DE LA DEMO ===")
+    SALIDA.mkdir(exist_ok=True)
+    (SALIDA / "salida_consola.txt").write_text("\n".join(registro) + "\n", encoding="utf-8")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Banco UV - proyecto final de ADA")
+    ap.add_argument("--demo", action="store_true",
+                    help="ejecuta una sesión guionada y guarda salida/salida_consola.txt")
+    ap.add_argument("--bd", default=str(RUTA_BD), help="ruta de la base de datos SQLite")
+    args = ap.parse_args(argv)
+    if args.demo:
+        return ejecutar_demo(Path(args.bd))
+    app = AppBanco(args.bd)
+    try:
+        app.ejecutar()
+    except (SalirApp, KeyboardInterrupt):
+        print("\nSesión finalizada.")
+    finally:
+        app.cerrar()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+################################################################
+# ARCHIVO: modelos.py
+################################################################
+
+"""Modelos de datos del Banco UV (clientes, cuentas y movimientos).
+
+Convenciones:
+  * El documento de un cliente y el número de cuenta se guardan como texto
+    (solo dígitos, sin ceros a la izquierda en el documento), pero se comparan
+    como enteros en la búsqueda binaria y en el ordenamiento.
+  * Los saldos son enteros en pesos colombianos (COP): evita errores de punto
+    flotante con dinero.
+"""
+from dataclasses import dataclass
+
+TIPOS_CUENTA = ("AHORROS", "CORRIENTE")
+
+
+@dataclass
+class Cliente:
+    id: int
+    documento: str
+    nombre: str
+    apellido: str
+    telefono: str = ""
+    email: str = ""
+
+    @property
+    def nombre_completo(self):
+        return f"{self.nombre} {self.apellido}"
+
+    @property
+    def clave_documento(self):
+        """Clave numérica para ordenar/buscar por documento."""
+        return int(self.documento)
+
+
+@dataclass
+class Cuenta:
+    id: int
+    numero: str
+    tipo: str
+    saldo: int
+    cliente_id: int
+    documento_titular: str = ""   # solo se llena en consultas con JOIN
+    titular: str = ""             # "Nombre Apellido", solo con JOIN
+
+    @property
+    def clave_numero(self):
+        """Clave numérica para ordenar/buscar por número de cuenta."""
+        return int(self.numero)
+
+
+@dataclass
+class Movimiento:
+    id: int
+    cuenta_id: int
+    tipo: str            # DEPOSITO | RETIRO
+    monto: int
+    saldo_resultante: int
+    fecha: str
+
+
+def normalizar_documento(texto):
+    """Quita separadores comunes: '1.098.765' -> '1098765'."""
+    return "".join(ch for ch in str(texto) if ch not in " .,-").strip()
+
+
+def es_documento_valido(texto):
+    """5 a 12 dígitos ASCII y sin cero inicial."""
+    t = str(texto)
+    return t.isascii() and t.isdigit() and 5 <= len(t) <= 12 and t[0] != "0"
+
+
+def formatear_pesos(valor):
+    """1234567 -> '$ 1.234.567' (separador de miles colombiano)."""
+    return "$ " + f"{valor:,}".replace(",", ".")
+
+################################################################
+# ARCHIVO: repositorio.py
+################################################################
+
+"""Capa de acceso a SQLite (Módulo A). Toda consulta usa parámetros '?'."""
+import random
+import sqlite3
+
+from modelos import (TIPOS_CUENTA, Cliente, Cuenta, Movimiento,
+                     es_documento_valido)
+
+
+class ErrorBanco(Exception):
+    """Error de regla de negocio (dato inválido, saldo insuficiente, etc.)."""
+
+
+def _cliente(f):
+    return Cliente(f["id"], f["documento"], f["nombre"], f["apellido"],
+                   f["telefono"] or "", f["email"] or "")
+
+
+def _cuenta(f):
+    return Cuenta(f["id"], f["numero"], f["tipo"], f["saldo"], f["cliente_id"])
+
+
+class Repositorio:
+    def __init__(self, ruta_bd):
+        self.ruta = str(ruta_bd)
+        self.con = sqlite3.connect(self.ruta)
+        self.con.row_factory = sqlite3.Row
+        self.con.execute("PRAGMA foreign_keys = ON")   # necesario para ON DELETE CASCADE
+
+    def cerrar(self):
+        self.con.close()
+
+    # ------------------------------------------------------------ clientes
+    def listar_clientes(self):
+        """Todos los clientes en orden de inserción (id). NO están ordenados por documento."""
+        filas = self.con.execute("SELECT * FROM clientes ORDER BY id").fetchall()
+        return [_cliente(f) for f in filas]
+
+    def contar_clientes(self):
+        return self.con.execute("SELECT COUNT(*) FROM clientes").fetchone()[0]
+
+    def crear_cliente(self, documento, nombre, apellido, telefono="", email=""):
+        if not es_documento_valido(documento):
+            raise ErrorBanco("Documento inválido: use de 5 a 12 dígitos, sin cero inicial.")
+        nombre, apellido = nombre.strip(), apellido.strip()
+        if not nombre or not apellido:
+            raise ErrorBanco("Nombre y apellido son obligatorios.")
+        try:
+            with self.con:
+                cur = self.con.execute(
+                    "INSERT INTO clientes (documento, nombre, apellido, telefono, email) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (documento, nombre, apellido, telefono.strip(), email.strip()))
+        except sqlite3.IntegrityError:
+            raise ErrorBanco(f"Ya existe un cliente con documento {documento}.")
+        return Cliente(cur.lastrowid, documento, nombre, apellido,
+                       telefono.strip(), email.strip())
+
+    def eliminar_cliente(self, cliente_id):
+        """Baja del cliente; sus cuentas y movimientos se borran en cascada."""
+        with self.con:
+            return self.con.execute("DELETE FROM clientes WHERE id = ?",
+                                    (cliente_id,)).rowcount
+
+    # -------------------------------------------------------------- cuentas
+    def _numero_nuevo(self, tipo):
+        prefijo = "3" if tipo == "AHORROS" else "4"
+        while True:
+            numero = prefijo + f"{random.randint(0, 999_999_999):09d}"
+            if not self.con.execute("SELECT 1 FROM cuentas WHERE numero = ?",
+                                    (numero,)).fetchone():
+                return numero
+
+    def crear_cuenta(self, cliente_id, tipo, saldo_inicial=0):
+        if tipo not in TIPOS_CUENTA:
+            raise ErrorBanco("Tipo de cuenta inválido (AHORROS o CORRIENTE).")
+        if saldo_inicial < 0:
+            raise ErrorBanco("El saldo inicial no puede ser negativo.")
+        numero = self._numero_nuevo(tipo)
+        with self.con:
+            cur = self.con.execute(
+                "INSERT INTO cuentas (numero, tipo, saldo, cliente_id) VALUES (?, ?, ?, ?)",
+                (numero, tipo, saldo_inicial, cliente_id))
+            if saldo_inicial > 0:
+                self.con.execute(
+                    "INSERT INTO movimientos (cuenta_id, tipo, monto, saldo_resultante) "
+                    "VALUES (?, 'DEPOSITO', ?, ?)", (cur.lastrowid, saldo_inicial, saldo_inicial))
+        return Cuenta(cur.lastrowid, numero, tipo, saldo_inicial, cliente_id)
+
+    def eliminar_cuenta(self, cuenta_id):
+        with self.con:
+            return self.con.execute("DELETE FROM cuentas WHERE id = ?",
+                                    (cuenta_id,)).rowcount
+
+    def cuentas_de(self, cliente_id):
+        filas = self.con.execute(
+            "SELECT * FROM cuentas WHERE cliente_id = ? ORDER BY id", (cliente_id,)).fetchall()
+        return [_cuenta(f) for f in filas]
+
+    def listar_cuentas_con_titular(self):
+        """Todas las cuentas con documento y nombre del titular (JOIN)."""
+        filas = self.con.execute(
+            "SELECT cu.*, cl.documento AS doc, cl.nombre AS nom, cl.apellido AS ape "
+            "FROM cuentas cu JOIN clientes cl ON cl.id = cu.cliente_id ORDER BY cu.id").fetchall()
+        cuentas = []
+        for f in filas:
+            c = _cuenta(f)
+            c.documento_titular = f["doc"]
+            c.titular = f"{f['nom']} {f['ape']}"
+            cuentas.append(c)
+        return cuentas
+
+    def resumen_por_cliente(self):
+        """{cliente_id: (num_cuentas, saldo_total)}"""
+        filas = self.con.execute(
+            "SELECT cliente_id, COUNT(*) AS n, SUM(saldo) AS total "
+            "FROM cuentas GROUP BY cliente_id").fetchall()
+        return {f["cliente_id"]: (f["n"], f["total"]) for f in filas}
+
+    # ----------------------------------------- extra (+1): depósito / retiro
+    def _saldo(self, cuenta_id):
+        fila = self.con.execute("SELECT saldo FROM cuentas WHERE id = ?",
+                                (cuenta_id,)).fetchone()
+        if fila is None:
+            raise ErrorBanco("La cuenta no existe.")
+        return fila["saldo"]
+
+    def _mover(self, cuenta_id, tipo, monto):
+        if monto <= 0:
+            raise ErrorBanco("El monto debe ser mayor que cero.")
+        with self.con:                                  # una sola transacción
+            saldo = self._saldo(cuenta_id)
+            if tipo == "RETIRO" and monto > saldo:
+                raise ErrorBanco("Saldo insuficiente para realizar el retiro.")
+            nuevo = saldo + monto if tipo == "DEPOSITO" else saldo - monto
+            self.con.execute("UPDATE cuentas SET saldo = ? WHERE id = ?", (nuevo, cuenta_id))
+            self.con.execute(
+                "INSERT INTO movimientos (cuenta_id, tipo, monto, saldo_resultante) "
+                "VALUES (?, ?, ?, ?)", (cuenta_id, tipo, monto, nuevo))
+        return nuevo
+
+    def depositar(self, cuenta_id, monto):
+        return self._mover(cuenta_id, "DEPOSITO", monto)
+
+    def retirar(self, cuenta_id, monto):
+        return self._mover(cuenta_id, "RETIRO", monto)
+
+    def historial(self, cuenta_id, limite=15):
+        """Últimos movimientos de la cuenta (el más reciente primero)."""
+        filas = self.con.execute(
+            "SELECT * FROM movimientos WHERE cuenta_id = ? ORDER BY id DESC LIMIT ?",
+            (cuenta_id, limite)).fetchall()
+        return [Movimiento(f["id"], f["cuenta_id"], f["tipo"], f["monto"],
+                           f["saldo_resultante"], f["fecha"]) for f in filas]
+
+################################################################
+# ARCHIVO: lista_doble.py
+################################################################
+
+"""Módulo B - Lista doblemente enlazada de clientes (en memoria).
+
+    None <- [cabeza] <-> [ ... ] <-> [cola] -> None
+
+Complejidades (n = número de nodos):
+    insertar_inicio / insertar_final .... Theta(1)
+    eliminar_nodo (nodo ya conocido) .... Theta(1)
+    buscar / eliminar por documento ..... O(n)   (búsqueda lineal)
+    recorrer_adelante / recorrer_atras .. Theta(n)
+"""
+from collections import namedtuple
+
+from busquedas import busqueda_lineal
+
+ResultadoEliminacion = namedtuple("ResultadoEliminacion", "estado dato pasos")
+# estado: "ELIMINADO" | "CANCELADO" | "NO_ENCONTRADO"
+
+
+class Nodo:
+    __slots__ = ("dato", "ant", "sig")
+
+    def __init__(self, dato):
+        self.dato = dato
+        self.ant = None
+        self.sig = None
+
+
+class ListaDoble:
+    def __init__(self, datos=None):
+        self.cabeza = None
+        self.cola = None
+        self._tam = 0
+        if datos is not None:
+            for d in datos:
+                self.insertar_final(d)
+
+    def __len__(self):
+        return self._tam
+
+    def __iter__(self):
+        return self.recorrer_adelante()
+
+    def esta_vacia(self):
+        return self._tam == 0
+
+    # ------------------------------------------------------------ insertar
+    def insertar_inicio(self, dato):
+        nodo = Nodo(dato)
+        if self.cabeza is None:
+            self.cabeza = self.cola = nodo
+        else:
+            nodo.sig = self.cabeza
+            self.cabeza.ant = nodo
+            self.cabeza = nodo
+        self._tam += 1
+        return nodo
+
+    def insertar_final(self, dato):
+        nodo = Nodo(dato)
+        if self.cola is None:
+            self.cabeza = self.cola = nodo
+        else:
+            nodo.ant = self.cola
+            self.cola.sig = nodo
+            self.cola = nodo
+        self._tam += 1
+        return nodo
+
+    # ----------------------------------------------------------- recorridos
+    def recorrer_adelante(self):
+        """Cabeza -> cola. Genera el dato de cada nodo."""
+        nodo = self.cabeza
+        while nodo is not None:
+            yield nodo.dato
+            nodo = nodo.sig
+
+    def recorrer_atras(self):
+        """Cola -> cabeza, siguiendo los punteros `ant`."""
+        nodo = self.cola
+        while nodo is not None:
+            yield nodo.dato
+            nodo = nodo.ant
+
+    # -------------------------------------------------------------- buscar
+    def buscar(self, documento):
+        """Búsqueda lineal por documento. Devuelve (nodo | None, pasos)."""
+        return busqueda_lineal(self, documento)
+
+    # ------------------------------------------------------------ eliminar
+    def eliminar_nodo(self, nodo):
+        """Desenlaza un nodo ya conocido en Theta(1). Devuelve su dato."""
+        if nodo.ant is None and nodo is not self.cabeza:
+            raise ValueError("El nodo no pertenece a la lista.")
+        if nodo.ant is None:
+            self.cabeza = nodo.sig
+        else:
+            nodo.ant.sig = nodo.sig
+        if nodo.sig is None:
+            self.cola = nodo.ant
+        else:
+            nodo.sig.ant = nodo.ant
+        nodo.ant = nodo.sig = None
+        self._tam -= 1
+        return nodo.dato
+
+    def eliminar(self, documento, confirmar, antes_de_desenlazar=None):
+        """Eliminación CON PERMISO del usuario.
+
+        confirmar(dato) -> bool   : solo si devuelve True se elimina.
+        antes_de_desenlazar(dato) : gancho opcional (p. ej. borrar en la BD); si
+                                    lanza una excepción, la lista queda intacta.
+        """
+        nodo, pasos = self.buscar(documento)
+        if nodo is None:
+            return ResultadoEliminacion("NO_ENCONTRADO", None, pasos)
+        if confirmar(nodo.dato) is not True:
+            return ResultadoEliminacion("CANCELADO", nodo.dato, pasos)
+        if antes_de_desenlazar is not None:
+            antes_de_desenlazar(nodo.dato)
+        self.eliminar_nodo(nodo)
+        return ResultadoEliminacion("ELIMINADO", nodo.dato, pasos)
+
+    # ----------------------------------------------------------- utilidades
+    def verificar_integridad(self):
+        """True si los enlaces siguiente/anterior son coherentes y el tamaño cuadra."""
+        previo, cuenta, nodo = None, 0, self.cabeza
+        while nodo is not None:
+            if nodo.ant is not previo:
+                return False
+            previo, nodo, cuenta = nodo, nodo.sig, cuenta + 1
+        if previo is not self.cola or cuenta != self._tam:
+            return False
+        cuenta_atras, nodo = 0, self.cola
+        while nodo is not None:
+            cuenta_atras += 1
+            nodo = nodo.ant
+        return cuenta_atras == self._tam
+
+################################################################
+# ARCHIVO: busquedas.py
+################################################################
+
+"""Módulo C - Búsquedas con conteo de pasos.
+
+Definición de "paso":
+  * Búsqueda lineal : un paso = un nodo examinado (una comparación de clave).
+  * Búsqueda binaria: un paso = una inspección del elemento central del
+    intervalo vigente (una iteración / una llamada recursiva).
+"""
+
+
+def busqueda_lineal(lista, documento):
+    """Recorre la lista doble de cabeza a cola buscando `documento` (texto).
+
+    Devuelve (nodo, pasos); nodo es None si no se encontró.
+    Mejor caso: 1 paso. Peor caso (último nodo o ausente): n pasos.
+    """
+    documento = str(documento)
+    pasos = 0
+    nodo = lista.cabeza
+    while nodo is not None:
+        pasos += 1
+        if nodo.dato.documento == documento:
+            return nodo, pasos
+        nodo = nodo.sig
+    return None, pasos
+
+
+def techo_pasos_binaria(n):
+    """Máximo de pasos de la búsqueda binaria en n elementos: floor(log2 n) + 1.
+
+    Para n >= 1 coincide exactamente con n.bit_length().
+    """
+    return n.bit_length()
+
+
+def _identidad(x):
+    return x
+
+
+def busqueda_binaria(arreglo, objetivo, key=None):
+    """Búsqueda binaria iterativa sobre un arreglo ORDENADO ascendentemente.
+
+    `key` extrae la clave comparable de cada elemento (por defecto, el propio
+    elemento). Devuelve (indice, pasos); indice = -1 si no está.
+    Recurrencia: T(n) = T(n/2) + Theta(1)  ->  Theta(log n).
+    """
+    key = key or _identidad
+    inicio, fin = 0, len(arreglo) - 1
+    pasos = 0
+    while inicio <= fin:
+        medio = (inicio + fin) // 2
+        pasos += 1
+        clave = key(arreglo[medio])
+        if clave == objetivo:
+            return medio, pasos
+        if clave < objetivo:
+            inicio = medio + 1
+        else:
+            fin = medio - 1
+    return -1, pasos
+
+
+def busqueda_binaria_recursiva(arreglo, objetivo, key=None, inicio=0, fin=None):
+    """Versión recursiva (a = 1, b = 2): refleja directamente T(n) = T(n/2) + Theta(1).
+
+    Devuelve (indice, pasos), idéntico a la versión iterativa.
+    """
+    key = key or _identidad
+    if fin is None:
+        fin = len(arreglo) - 1
+    if inicio > fin:
+        return -1, 0
+    medio = (inicio + fin) // 2
+    clave = key(arreglo[medio])
+    if clave == objetivo:
+        return medio, 1
+    if clave < objetivo:
+        indice, pasos = busqueda_binaria_recursiva(arreglo, objetivo, key, medio + 1, fin)
+    else:
+        indice, pasos = busqueda_binaria_recursiva(arreglo, objetivo, key, inicio, medio - 1)
+    return indice, pasos + 1
+
+################################################################
+# ARCHIVO: merge_sort.py
+################################################################
+
+"""Módulo D - Merge Sort propio (divide y vencerás).
+
+Este módulo NO usa las funciones de ordenamiento incorporadas de Python:
+toda la ordenación se hace con la mezcla de mitades implementada aquí.
+
+Recurrencia:  T(n) = 2 T(n/2) + Theta(n)   ->   Theta(n log n)   (a=2, b=2, k=1)
+Espacio auxiliar: Theta(n).  El algoritmo es estable.
+"""
+import unicodedata
+from dataclasses import dataclass
+
+
+@dataclass
+class Contador:
+    """Operaciones realizadas por una ejecución de merge_sort."""
+    comparaciones: int = 0   # comparaciones entre claves
+    movimientos: int = 0     # elementos escritos en los arreglos de mezcla
+
+
+def merge_sort(datos, key=None, reverse=False, contador=None):
+    """Devuelve una lista NUEVA con `datos` ordenados (la entrada no se modifica).
+
+    key      : función que extrae la clave de comparación (por defecto, el elemento).
+    reverse  : True para orden descendente (se mantiene la estabilidad).
+    contador : instancia de Contador para registrar comparaciones y movimientos.
+    """
+    if contador is None:
+        contador = Contador()
+    # Se calcula la clave una sola vez por elemento; solo las claves se comparan.
+    pares = [((key(x) if key else x), x) for x in datos]
+    return [x for _, x in _ordenar(pares, reverse, contador)]
+
+
+def _ordenar(pares, reverse, contador):
+    n = len(pares)
+    if n <= 1:                                    # caso base
+        return list(pares)
+    medio = n // 2                                # DIVIDIR en dos mitades
+    izquierda = _ordenar(pares[:medio], reverse, contador)   # CONQUISTAR (a = 2)
+    derecha = _ordenar(pares[medio:], reverse, contador)     # subproblemas de tamaño n/2 (b = 2)
+    return _mezclar(izquierda, derecha, reverse, contador)   # COMBINAR en Theta(n) (k = 1)
+
+
+def _mezclar(izq, der, reverse, contador):
+    resultado = []
+    i = j = 0
+    while i < len(izq) and j < len(der):
+        contador.comparaciones += 1
+        # '<=' (o '>=') toma primero el de la izquierda en empates: estabilidad.
+        if (izq[i][0] >= der[j][0]) if reverse else (izq[i][0] <= der[j][0]):
+            resultado.append(izq[i])
+            i += 1
+        else:
+            resultado.append(der[j])
+            j += 1
+        contador.movimientos += 1
+    while i < len(izq):                           # sobrantes de la izquierda
+        resultado.append(izq[i])
+        i += 1
+        contador.movimientos += 1
+    while j < len(der):                           # sobrantes de la derecha
+        resultado.append(der[j])
+        j += 1
+        contador.movimientos += 1
+    return resultado
+
+
+# ---------------------------------------------------------------- claves
+def _sin_tildes(texto):
+    """'Álvarez' -> 'alvarez'; la ñ se conserva como letra posterior a la n."""
+    texto = texto.casefold().replace("ñ", "n~")   # '~' > 'z': ñ queda después de la n
+    base = unicodedata.normalize("NFD", texto)
+    return "".join(c for c in base if not unicodedata.combining(c))
+
+
+def clave_nombre(cliente):
+    """Clave para ordenar clientes: (apellido, nombre, documento)."""
+    return (_sin_tildes(cliente.apellido), _sin_tildes(cliente.nombre),
+            int(cliente.documento))
+
+
+def clave_saldo(cuenta):
+    return cuenta.saldo
+
+################################################################
+# ARCHIVO: exportar.py
+################################################################
+
+"""Exportación a CSV (UTF-8 con BOM para que Excel respete las tildes)."""
+import csv
+from pathlib import Path
+
+
+def escribir_csv(ruta, encabezados, filas):
+    """Escribe un CSV y devuelve el número de filas de datos escritas."""
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    filas = list(filas)
+    with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
+        escritor = csv.writer(f)
+        escritor.writerow(encabezados)
+        escritor.writerows(filas)
+    return len(filas)
+
+
+def exportar_clientes(ruta, clientes_ordenados, resumen):
+    """clientes_ordenados: lista ya ordenada; resumen: {cliente_id: (n_cuentas, saldo_total)}."""
+    filas = []
+    for pos, c in enumerate(clientes_ordenados, start=1):
+        n_cuentas, total = resumen.get(c.id, (0, 0))
+        filas.append((pos, c.apellido, c.nombre, c.documento, c.telefono, c.email,
+                      n_cuentas, total))
+    return escribir_csv(
+        ruta,
+        ["posicion", "apellido", "nombre", "documento", "telefono", "email",
+         "num_cuentas", "saldo_total_cop"],
+        filas)
+
+
+def exportar_cuentas(ruta, cuentas_ordenadas):
+    filas = [(pos, c.numero, c.tipo, c.saldo, c.documento_titular, c.titular)
+             for pos, c in enumerate(cuentas_ordenadas, start=1)]
+    return escribir_csv(
+        ruta,
+        ["posicion", "numero_cuenta", "tipo", "saldo_cop", "documento_titular", "titular"],
+        filas)
+
+################################################################
+# ARCHIVO: experimentos.py
+################################################################
+
+"""Evidencia empírica: pasos medidos vs. predicción teórica.
+
+Búsquedas:  lineal ~ n (peor) y (n+1)/2 (promedio);  binaria <= floor(log2 n)+1.
+Merge Sort: comparaciones ~ n log2 n.
+Los datos son sintéticos y reproducibles (semilla fija).
+"""
+import math
+import random
+from dataclasses import dataclass
+
+from busquedas import busqueda_binaria, busqueda_lineal, techo_pasos_binaria
+from exportar import escribir_csv
+from lista_doble import ListaDoble
+from merge_sort import Contador, merge_sort
+from modelos import Cliente
+
+TAMANOS = (10, 50, 100, 500, 1000, 5000, 10000, 20000)
+SEMILLA = 2026
+MUESTRA_LINEAL = 300          # claves muestreadas en la búsqueda lineal si n > 300
+
+
+@dataclass
+class FilaBusqueda:
+    etiqueta: str
+    n: int
+    lineal_peor: int
+    lineal_prom: float
+    lineal_prom_teo: float      # (n + 1) / 2
+    binaria_max: int
+    binaria_techo: int          # floor(log2 n) + 1
+    binaria_prom: float
+    log2_n: float
+
+
+@dataclass
+class FilaMerge:
+    n: int
+    comps_aleatorio: int
+    mov_aleatorio: int
+    n_log2_n: float
+    razon: float                # comps_aleatorio / (n log2 n)
+    comps_ordenado: int
+    comps_inverso: int
+
+
+def medir_busquedas(documentos, etiqueta="", muestra=MUESTRA_LINEAL, semilla=SEMILLA):
+    """Mide pasos de ambas búsquedas sobre los `documentos` (enteros, en el orden dado).
+
+    * Lineal  : sobre una ListaDoble en ese orden; promedio sobre todas las claves
+                (o `muestra` posiciones equiespaciadas si n es grande); peor caso con clave ausente.
+    * Binaria : sobre el arreglo ordenado con Merge Sort propio; EXHAUSTIVA (todas las claves).
+    """
+    docs = list(documentos)
+    n = len(docs)
+    lista = ListaDoble(Cliente(i, str(d), "x", "x") for i, d in enumerate(docs, start=1))
+    arreglo = merge_sort(docs)
+
+    # Muestra sistemática: `muestra` posiciones equiespaciadas de la lista (o todas si n <= muestra).
+    objetivos = docs if n <= muestra else [docs[k * n // muestra] for k in range(muestra)]
+    pasos_lin = [busqueda_lineal(lista, str(d))[1] for d in objetivos]
+    peor_lineal = busqueda_lineal(lista, "0")[1]          # clave ausente: recorre los n nodos
+    pasos_bin = [busqueda_binaria(arreglo, d)[1] for d in docs]
+
+    return FilaBusqueda(
+        etiqueta=etiqueta or str(n), n=n,
+        lineal_peor=peor_lineal,
+        lineal_prom=sum(pasos_lin) / len(pasos_lin),
+        lineal_prom_teo=(n + 1) / 2,
+        binaria_max=max(pasos_bin),
+        binaria_techo=techo_pasos_binaria(n),
+        binaria_prom=sum(pasos_bin) / n,
+        log2_n=math.log2(n))
+
+
+def medir_merge_sort(n, semilla=SEMILLA):
+    rng = random.Random(semilla + n)
+    datos = rng.sample(range(10 * n), n)
+    c_alea, c_ord, c_inv = Contador(), Contador(), Contador()
+    ordenado = merge_sort(datos, contador=c_alea)
+    merge_sort(ordenado, contador=c_ord)                       # ya ordenado
+    merge_sort(ordenado, reverse=True, contador=c_inv)         # ordenado al revés
+    n_log = n * math.log2(n)
+    return FilaMerge(n, c_alea.comparaciones, c_alea.movimientos, n_log,
+                     c_alea.comparaciones / n_log, c_ord.comparaciones, c_inv.comparaciones)
+
+
+def experimento_completo(tamanos=TAMANOS, semilla=SEMILLA):
+    rng = random.Random(semilla)
+    filas_b = []
+    for n in tamanos:
+        docs = rng.sample(range(10_000_000, 10_000_000 + 50 * n), n)
+        filas_b.append(medir_busquedas(docs, semilla=semilla))
+    filas_m = [medir_merge_sort(n, semilla) for n in tamanos]
+    return filas_b, filas_m
+
+
+# --------------------------------------------------------------- salida
+def tabla_busquedas(filas):
+    enc = (f"{'n':>8} | {'LIN peor':>8} {'LIN prom':>9} {'(n+1)/2':>9} | "
+           f"{'BIN max':>7} {'floor(log2 n)+1':>15} {'BIN prom':>9} {'log2 n':>7}")
+    lineas = [enc, "-" * len(enc)]
+    for f in filas:
+        lineas.append(
+            f"{f.etiqueta:>8} | {f.lineal_peor:>8} {f.lineal_prom:>9.1f} {f.lineal_prom_teo:>9.1f} | "
+            f"{f.binaria_max:>7} {f.binaria_techo:>15} {f.binaria_prom:>9.2f} {f.log2_n:>7.2f}")
+    return lineas
+
+
+def tabla_merge(filas):
+    enc = (f"{'n':>8} | {'comparaciones':>13} {'n*log2(n)':>11} {'razon':>6} | "
+           f"{'movimientos':>11} | {'ya ordenado':>11} {'inverso':>9}")
+    lineas = [enc, "-" * len(enc)]
+    for f in filas:
+        lineas.append(
+            f"{f.n:>8} | {f.comps_aleatorio:>13} {f.n_log2_n:>11.0f} {f.razon:>6.3f} | "
+            f"{f.mov_aleatorio:>11} | {f.comps_ordenado:>11} {f.comps_inverso:>9}")
+    return lineas
+
+
+def guardar_csv(dir_salida, filas_b, filas_m):
+    """filas_b puede incluir una fila de la BD real (etiqueta terminada en '*')."""
+    escribir_csv(
+        dir_salida / "evidencia_busquedas.csv",
+        ["origen", "n", "lineal_peor", "lineal_prom", "lineal_prom_teorico", "binaria_max",
+         "binaria_techo_teorico", "binaria_prom", "log2_n"],
+        [("BD real" if f.etiqueta.endswith("*") else "sintetico", f.n, f.lineal_peor,
+          round(f.lineal_prom, 2), f.lineal_prom_teo, f.binaria_max, f.binaria_techo,
+          round(f.binaria_prom, 3), round(f.log2_n, 3)) for f in filas_b])
+    escribir_csv(
+        dir_salida / "evidencia_mergesort.csv",
+        ["n", "comparaciones_aleatorio", "movimientos_aleatorio", "n_log2_n", "razon",
+         "comparaciones_ya_ordenado", "comparaciones_inverso"],
+        [(f.n, f.comps_aleatorio, f.mov_aleatorio, round(f.n_log2_n, 1), round(f.razon, 4),
+          f.comps_ordenado, f.comps_inverso) for f in filas_m])
+
+################################################################
+# ARCHIVO: graficar_evidencia.py
+################################################################
+
+"""Genera salida/grafica_evidencia.png a partir de los CSV de evidencia.
+
+Opcional: requiere matplotlib (python -m pip install matplotlib).
+Antes ejecute la opción 11 del menú (o `python main.py --demo`) para crear los CSV.
+"""
+import csv
+import math
+import sys
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parent
+SALIDA = RAIZ / "salida"
+
+
+def leer(nombre):
+    with open(SALIDA / nombre, newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f))
+
+
+def main():
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("Falta matplotlib: python -m pip install matplotlib")
+        return 1
+    try:
+        busq = [f for f in leer("evidencia_busquedas.csv") if f["origen"] == "sintetico"]
+        merge = leer("evidencia_mergesort.csv")
+    except FileNotFoundError:
+        print("No hay CSV de evidencia: ejecute antes la opción 11 del menú.")
+        return 1
+
+    n = [int(f["n"]) for f in busq]
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(9.2, 3.4))
+
+    a1.plot(n, [int(f["lineal_peor"]) for f in busq], "o", color="#c0392b", label="lineal, peor caso (medido)")
+    a1.plot(n, n, "-", color="#c0392b", lw=1, label="teoría: n")
+    a1.plot(n, [float(f["lineal_prom"]) for f in busq], "s", color="#e67e22", label="lineal, promedio (medido)")
+    a1.plot(n, [(x + 1) / 2 for x in n], "--", color="#e67e22", lw=1, label="teoría: (n+1)/2")
+    a1.plot(n, [int(f["binaria_max"]) for f in busq], "^", color="#2471a3", label="binaria, máximo (medido)")
+    a1.plot(n, [math.floor(math.log2(x)) + 1 for x in n], "-", color="#2471a3", lw=1, label="teoría: ⌊log₂ n⌋+1")
+    a1.set_xscale("log"); a1.set_yscale("log")
+    a1.set_xlabel("n (escala log)"); a1.set_ylabel("pasos (escala log)")
+    a1.set_title("Búsquedas: pasos vs n", fontsize=10)
+    a1.legend(fontsize=6.5); a1.grid(alpha=.3, which="both")
+
+    nm = [int(f["n"]) for f in merge]
+    a2.plot(nm, [int(f["comparaciones_aleatorio"]) for f in merge], "o", color="#1e8449", label="comparaciones (medido)")
+    a2.plot(nm, [float(f["n_log2_n"]) for f in merge], "-", color="#1e8449", lw=1, label="teoría: n·log₂ n")
+    a2.plot(nm, nm, ":", color="gray", lw=1, label="referencia: n")
+    a2.set_xscale("log"); a2.set_yscale("log")
+    a2.set_xlabel("n (escala log)"); a2.set_ylabel("comparaciones (escala log)")
+    a2.set_title("Merge Sort: comparaciones vs n·log₂ n", fontsize=10)
+    a2.legend(fontsize=6.5); a2.grid(alpha=.3, which="both")
+
+    fig.tight_layout()
+    destino = SALIDA / "grafica_evidencia.png"
+    fig.savefig(destino, dpi=200)
+    print("Guardado:", destino)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+################################################################
+# ARCHIVO: db/crear_bd.py
+################################################################
+
+"""Crea (o regenera) la base de datos SQLite del Banco UV.
+
+Uso:
+    python db/crear_bd.py                  # esquema + datos_iniciales.sql (60 clientes)
+    python db/crear_bd.py --clientes 200   # esquema + 200 clientes aleatorios
+    python db/crear_bd.py --generar-sql    # reescribe sql/datos_iniciales.sql
+
+Solo usa la biblioteca estándar. Los datos son sintéticos y reproducibles
+(semilla fija), de modo que cualquier persona obtiene la misma base.
+"""
+import argparse
+import random
+import sqlite3
+import unicodedata
+from pathlib import Path
+
+DIR_DB = Path(__file__).resolve().parent
+RUTA_BD = DIR_DB / "banco.db"
+SQL_ESQUEMA = DIR_DB / "sql" / "esquema.sql"
+SQL_DATOS = DIR_DB / "sql" / "datos_iniciales.sql"
+
+N_CLIENTES_INICIAL = 60      # el enunciado exige >= 50
+SEMILLA = 2026
+FECHA_APERTURA = "2026-01-15 08:30:00"
+
+NOMBRES = [
+    "Juan", "María", "Carlos", "Ana", "Luis", "Laura", "Andrés", "Camila",
+    "Santiago", "Valentina", "Daniela", "Sebastián", "Diana", "Jorge", "Paola",
+    "Felipe", "Natalia", "Esteban", "Carolina", "Miguel", "Juliana", "Camilo",
+    "Mariana", "David", "Sofía", "Alejandro", "Paula", "Julián", "Lucía",
+    "Mateo", "Isabela", "Nicolás", "Tatiana", "Óscar", "Ángela", "Iván",
+]
+APELLIDOS = [
+    "Gómez", "Rodríguez", "Martínez", "López", "García", "Hernández", "Ramírez",
+    "Torres", "Vargas", "Castro", "Rojas", "Moreno", "Muñoz", "Jiménez", "Ortiz",
+    "Cardona", "Ospina", "Salazar", "Quintero", "Arango", "Valencia", "Zapata",
+    "Álvarez", "Echeverry", "Marín", "Ríos", "Cruz", "Peña", "Úsuga", "Mejía",
+    "Ñáñez", "Bedoya", "Londoño", "Cifuentes", "Patiño", "Escobar",
+]
+PREFIJOS_CEL = ["00", "01", "02", "04", "05", "10", "11", "12", "13", "14",
+                "15", "16", "17", "18", "19", "20", "21", "22", "23"]
+
+
+def _ascii_minusculas(texto):
+    """'Álvarez Ríos' -> 'alvarezrios' (para correos)."""
+    base = unicodedata.normalize("NFD", texto)
+    base = "".join(c for c in base if not unicodedata.combining(c))
+    return "".join(c for c in base.lower() if c.isalnum())
+
+
+def _sql(valor):
+    """Literal SQL seguro para texto o entero."""
+    if isinstance(valor, int):
+        return str(valor)
+    return "'" + str(valor).replace("'", "''") + "'"
+
+
+def generar_datos(n_clientes=N_CLIENTES_INICIAL, semilla=SEMILLA):
+    """Devuelve (clientes, cuentas, movimientos) como listas de tuplas."""
+    rng = random.Random(semilla)
+    documentos, numeros = set(), set()
+    clientes, cuentas, movimientos = [], [], []
+    for cid in range(1, n_clientes + 1):
+        while True:
+            doc = rng.randint(10_000_000, 1_150_000_000)
+            if doc not in documentos:
+                documentos.add(doc)
+                break
+        nombre = rng.choice(NOMBRES)
+        ap1 = rng.choice(APELLIDOS)
+        ap2 = rng.choice([a for a in APELLIDOS if a != ap1])
+        telefono = "3" + rng.choice(PREFIJOS_CEL) + f"{rng.randint(0, 9_999_999):07d}"
+        email = f"{_ascii_minusculas(nombre)}.{_ascii_minusculas(ap1)}{cid}@example.com"
+        clientes.append((cid, str(doc), nombre, f"{ap1} {ap2}", telefono, email))
+
+        tipos = [rng.choice(["AHORROS", "CORRIENTE"])]
+        if rng.random() < 0.40:                       # segunda cuenta, otro tipo
+            tipos.append("CORRIENTE" if tipos[0] == "AHORROS" else "AHORROS")
+        for tipo in tipos:
+            while True:
+                numero = ("3" if tipo == "AHORROS" else "4") + f"{rng.randint(0, 999_999_999):09d}"
+                if numero not in numeros:
+                    numeros.add(numero)
+                    break
+            saldo = 0 if rng.random() < 0.08 else rng.randrange(50_000, 15_000_001, 1000)
+            cuenta_id = len(cuentas) + 1
+            cuentas.append((cuenta_id, numero, tipo, saldo, cid))
+            if saldo > 0:                             # historial: depósito de apertura
+                movimientos.append((cuenta_id, "DEPOSITO", saldo, saldo, FECHA_APERTURA))
+    return clientes, cuentas, movimientos
+
+
+def construir_sql_datos(clientes, cuentas, movimientos):
+    """Convierte los datos generados en sentencias INSERT (texto SQL)."""
+    def bloque(tabla, columnas, filas):
+        valores = ",\n".join("    (" + ", ".join(_sql(v) for v in f) + ")" for f in filas)
+        return f"INSERT INTO {tabla} ({', '.join(columnas)}) VALUES\n{valores};\n"
+
+    return (
+        "-- Banco UV - datos iniciales (sinteticos, reproducibles)\n"
+        f"-- {len(clientes)} clientes, {len(cuentas)} cuentas, {len(movimientos)} movimientos\n"
+        "-- Generado con: python db/crear_bd.py --generar-sql\n\n"
+        + bloque("clientes", ["id", "documento", "nombre", "apellido", "telefono", "email"], clientes)
+        + "\n"
+        + bloque("cuentas", ["id", "numero", "tipo", "saldo", "cliente_id"], cuentas)
+        + "\n"
+        + bloque("movimientos", ["cuenta_id", "tipo", "monto", "saldo_resultante", "fecha"], movimientos)
+    )
+
+
+def escribir_sql_datos(n_clientes=N_CLIENTES_INICIAL, semilla=SEMILLA):
+    texto = construir_sql_datos(*generar_datos(n_clientes, semilla))
+    SQL_DATOS.write_text(texto, encoding="utf-8")
+    return SQL_DATOS
+
+
+def crear_bd(ruta=RUTA_BD, n_clientes=None, semilla=SEMILLA):
+    """(Re)crea la BD: ejecuta el esquema y carga los datos.
+
+    n_clientes=None -> usa sql/datos_iniciales.sql (si no existe, lo genera).
+    n_clientes=N    -> genera N clientes aleatorios directamente en memoria.
+    """
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    if n_clientes is None:
+        if not SQL_DATOS.exists():
+            escribir_sql_datos()
+        sql_datos = SQL_DATOS.read_text(encoding="utf-8")
+    else:
+        sql_datos = construir_sql_datos(*generar_datos(n_clientes, semilla))
+
+    con = sqlite3.connect(str(ruta))
+    try:
+        con.executescript(SQL_ESQUEMA.read_text(encoding="utf-8"))
+        con.executescript(sql_datos)
+        con.commit()
+    finally:
+        con.close()
+    return ruta
+
+
+def _resumen(ruta):
+    con = sqlite3.connect(str(ruta))
+    try:
+        nc = con.execute("SELECT COUNT(*) FROM clientes").fetchone()[0]
+        na = con.execute("SELECT COUNT(*) FROM cuentas").fetchone()[0]
+        ah = con.execute("SELECT COUNT(*) FROM cuentas WHERE tipo='AHORROS'").fetchone()[0]
+        return nc, na, ah, na - ah
+    finally:
+        con.close()
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Crea la base de datos banco.db")
+    ap.add_argument("--clientes", type=int, default=None,
+                    help="generar N clientes aleatorios en lugar de usar datos_iniciales.sql")
+    ap.add_argument("--generar-sql", action="store_true",
+                    help="reescribe sql/datos_iniciales.sql con la semilla fija")
+    ap.add_argument("--ruta", default=str(RUTA_BD), help="ruta del archivo .db")
+    args = ap.parse_args()
+
+    if args.generar_sql:
+        print("Escrito:", escribir_sql_datos())
+    ruta = crear_bd(args.ruta, args.clientes)
+    nc, na, ah, co = _resumen(ruta)
+    print(f"BD creada en {ruta}: {nc} clientes, {na} cuentas "
+          f"({ah} AHORROS, {co} CORRIENTE).")
+
+################################################################
+# ARCHIVO: db/sql/esquema.sql
+################################################################
+
+-- Banco UV - esquema SQLite
+-- Relaciones: clientes 1---N cuentas 1---N movimientos
+-- Las bajas se propagan en cascada (requiere PRAGMA foreign_keys = ON,
+-- que el repositorio activa en cada conexion).
+
+PRAGMA foreign_keys = ON;
+
+DROP TABLE IF EXISTS movimientos;
+DROP TABLE IF EXISTS cuentas;
+DROP TABLE IF EXISTS clientes;
+
+CREATE TABLE clientes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    documento  TEXT    NOT NULL UNIQUE
+               CHECK (length(documento) BETWEEN 5 AND 12
+                      AND documento NOT GLOB '*[^0-9]*'),
+    nombre     TEXT    NOT NULL,
+    apellido   TEXT    NOT NULL,
+    telefono   TEXT,
+    email      TEXT
+);
+
+CREATE TABLE cuentas (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    numero      TEXT    NOT NULL UNIQUE
+                CHECK (length(numero) = 10 AND numero NOT GLOB '*[^0-9]*'),
+    tipo        TEXT    NOT NULL CHECK (tipo IN ('AHORROS', 'CORRIENTE')),
+    saldo       INTEGER NOT NULL DEFAULT 0 CHECK (saldo >= 0),   -- pesos (COP)
+    cliente_id  INTEGER NOT NULL
+                REFERENCES clientes(id) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_cuentas_cliente ON cuentas(cliente_id);
+
+-- Extra opcional (+1): historial simple de movimientos
+CREATE TABLE movimientos (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    cuenta_id         INTEGER NOT NULL
+                      REFERENCES cuentas(id) ON DELETE CASCADE,
+    tipo              TEXT    NOT NULL CHECK (tipo IN ('DEPOSITO', 'RETIRO')),
+    monto             INTEGER NOT NULL CHECK (monto > 0),
+    saldo_resultante  INTEGER NOT NULL,
+    fecha             TEXT    NOT NULL DEFAULT (datetime('now', 'localtime'))
+);
+
+CREATE INDEX idx_movimientos_cuenta ON movimientos(cuenta_id);
+
+################################################################
+# ARCHIVO: pruebas/test_banco.py
+################################################################
+
+"""Pruebas unitarias del Banco UV.   Ejecutar:  python -m unittest discover -s pruebas -v
+
+Nota: aquí SÍ se usa sorted() para verificar el resultado de Merge Sort (es el
+oráculo de la prueba); el código del proyecto no lo usa (ver test_sin_sort_incorporado).
+"""
+import ast
+import csv
+import math
+import random
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(RAIZ))
+
+from busquedas import (busqueda_binaria, busqueda_binaria_recursiva,   # noqa: E402
+                       busqueda_lineal, techo_pasos_binaria)
+from db.crear_bd import crear_bd                                      # noqa: E402
+from exportar import exportar_clientes                                # noqa: E402
+from lista_doble import ListaDoble                                    # noqa: E402
+from main import AppBanco, SalirApp                                   # noqa: E402
+from merge_sort import Contador, clave_nombre, merge_sort             # noqa: E402
+from modelos import Cliente, es_documento_valido                      # noqa: E402
+from repositorio import ErrorBanco, Repositorio                       # noqa: E402
+
+
+def clientes_falsos(documentos):
+    return [Cliente(i, str(d), f"N{i}", f"A{i}") for i, d in enumerate(documentos, start=1)]
+
+
+class PruebasListaDoble(unittest.TestCase):
+    def test_recorridos_adelante_y_atras(self):
+        lista = ListaDoble(clientes_falsos([5, 6, 7, 8]))
+        adelante = [c.documento for c in lista.recorrer_adelante()]
+        atras = [c.documento for c in lista.recorrer_atras()]
+        self.assertEqual(adelante, ["5", "6", "7", "8"])
+        self.assertEqual(atras, ["8", "7", "6", "5"])
+        self.assertTrue(lista.verificar_integridad())
+
+    def test_insertar_inicio_y_final(self):
+        lista = ListaDoble()
+        lista.insertar_final(clientes_falsos([2])[0])
+        lista.insertar_inicio(clientes_falsos([1])[0])
+        lista.insertar_final(clientes_falsos([3])[0])
+        self.assertEqual([c.documento for c in lista], ["1", "2", "3"])
+        self.assertEqual(len(lista), 3)
+        self.assertTrue(lista.verificar_integridad())
+
+    def test_eliminar_con_permiso_y_sin_permiso(self):
+        lista = ListaDoble(clientes_falsos([10, 20, 30]))
+        res = lista.eliminar("20", confirmar=lambda c: False)          # el usuario dice "n"
+        self.assertEqual(res.estado, "CANCELADO")
+        self.assertEqual(len(lista), 3)
+        res = lista.eliminar("20", confirmar=lambda c: True)           # el usuario dice "s"
+        self.assertEqual(res.estado, "ELIMINADO")
+        self.assertEqual([c.documento for c in lista], ["10", "30"])
+        self.assertEqual([c.documento for c in lista.recorrer_atras()], ["30", "10"])
+        self.assertEqual(lista.eliminar("999", lambda c: True).estado, "NO_ENCONTRADO")
+        self.assertTrue(lista.verificar_integridad())
+
+    def test_eliminar_extremos_y_unico(self):
+        lista = ListaDoble(clientes_falsos([1, 2, 3]))
+        lista.eliminar("1", lambda c: True)       # cabeza
+        lista.eliminar("3", lambda c: True)       # cola
+        self.assertEqual(lista.cabeza, lista.cola)
+        lista.eliminar("2", lambda c: True)       # único nodo
+        self.assertTrue(lista.esta_vacia())
+        self.assertIsNone(lista.cabeza)
+        self.assertIsNone(lista.cola)
+        self.assertTrue(lista.verificar_integridad())
+
+    def test_gancho_que_falla_deja_la_lista_intacta(self):
+        lista = ListaDoble(clientes_falsos([1, 2]))
+
+        def falla(_):
+            raise RuntimeError("fallo de BD simulado")
+
+        with self.assertRaises(RuntimeError):
+            lista.eliminar("1", lambda c: True, antes_de_desenlazar=falla)
+        self.assertEqual(len(lista), 2)
+        self.assertTrue(lista.verificar_integridad())
+
+    def test_eliminar_nodo_ajeno(self):
+        lista = ListaDoble(clientes_falsos([1, 2]))
+        nodo, _ = lista.buscar("2")
+        lista.eliminar_nodo(nodo)
+        with self.assertRaises(ValueError):
+            lista.eliminar_nodo(nodo)             # ya no pertenece a la lista
+
+
+class PruebasBusquedas(unittest.TestCase):
+    def test_lineal_cuenta_pasos(self):
+        lista = ListaDoble(clientes_falsos([11, 22, 33, 44, 55]))
+        self.assertEqual(busqueda_lineal(lista, "11")[1], 1)          # mejor caso
+        self.assertEqual(busqueda_lineal(lista, "55")[1], 5)          # peor caso
+        nodo, pasos = busqueda_lineal(lista, "99")                    # ausente
+        self.assertIsNone(nodo)
+        self.assertEqual(pasos, 5)
+
+    def test_binaria_correcta_y_dentro_del_techo(self):
+        for n in (1, 2, 3, 4, 7, 8, 15, 16, 100, 1000):
+            arr = list(range(0, 3 * n, 3))
+            techo = techo_pasos_binaria(n)
+            self.assertEqual(techo, math.floor(math.log2(n)) + 1)
+            maximo = 0
+            for i, v in enumerate(arr):
+                idx, pasos = busqueda_binaria(arr, v)
+                self.assertEqual(idx, i)
+                self.assertLessEqual(pasos, techo)
+                self.assertEqual(busqueda_binaria_recursiva(arr, v), (idx, pasos))
+                maximo = max(maximo, pasos)
+            self.assertEqual(maximo, techo)                           # la cota se alcanza
+            for ausente in (-1, 1, 3 * n + 5):
+                self.assertEqual(busqueda_binaria(arr, ausente)[0], -1)
+                self.assertLessEqual(busqueda_binaria(arr, ausente)[1], techo)
+
+    def test_binaria_arreglo_vacio_y_con_key(self):
+        self.assertEqual(busqueda_binaria([], 5), (-1, 0))
+        arr = clientes_falsos([10, 20, 30])
+        idx, _ = busqueda_binaria(arr, 20, key=lambda c: c.clave_documento)
+        self.assertEqual(idx, 1)
+
+
+class PruebasMergeSort(unittest.TestCase):
+    def test_coincide_con_sorted_en_datos_aleatorios(self):
+        rng = random.Random(1)
+        for n in (0, 1, 2, 3, 10, 101, 1000):
+            datos = [rng.randint(0, 50) for _ in range(n)]            # con repetidos
+            copia = list(datos)
+            self.assertEqual(merge_sort(datos), sorted(datos))
+            self.assertEqual(merge_sort(datos, reverse=True), sorted(datos, reverse=True))
+            self.assertEqual(datos, copia)                            # no modifica la entrada
+
+    def test_estabilidad(self):
+        datos = [("b", 1), ("a", 2), ("b", 3), ("a", 4), ("b", 5)]
+        self.assertEqual(merge_sort(datos, key=lambda x: x[0]),
+                         [("a", 2), ("a", 4), ("b", 1), ("b", 3), ("b", 5)])
+        self.assertEqual(merge_sort(datos, key=lambda x: x[0], reverse=True),
+                         [("b", 1), ("b", 3), ("b", 5), ("a", 2), ("a", 4)])
+
+    def test_comparaciones_dentro_de_cotas_teoricas(self):
+        rng = random.Random(2)
+        for n in (16, 100, 1000, 4096):
+            c = Contador()
+            merge_sort(rng.sample(range(10 * n), n), contador=c)
+            self.assertLessEqual(c.comparaciones, n * math.ceil(math.log2(n)) - n + 1)
+            self.assertGreaterEqual(c.comparaciones, (n / 2) * math.floor(math.log2(n)))
+
+    def test_orden_alfabetico_con_tildes_y_enie(self):
+        c = [Cliente(1, "100000", "Ana", "Zapata"), Cliente(2, "100001", "Luis", "Álvarez"),
+             Cliente(3, "100002", "Eva", "Ñáñez"), Cliente(4, "100003", "Mía", "Nieto"),
+             Cliente(5, "100004", "Bea", "Álvarez")]
+        orden = [x.nombre for x in merge_sort(c, key=clave_nombre)]
+        self.assertEqual(orden, ["Bea", "Luis", "Mía", "Eva", "Ana"])   # Álvarez, Álvarez, Nieto, Ñáñez, Zapata
+
+    def test_exportar_csv(self):
+        clientes = clientes_falsos([30, 10, 20])
+        ordenados = merge_sort(clientes, key=lambda c: c.clave_documento)
+        with tempfile.TemporaryDirectory() as d:
+            ruta = Path(d) / "x.csv"
+            self.assertEqual(exportar_clientes(ruta, ordenados, {}), 3)
+            with open(ruta, newline="", encoding="utf-8-sig") as f:
+                filas = list(csv.DictReader(f))
+        self.assertEqual([r["documento"] for r in filas], ["10", "20", "30"])
+        self.assertEqual([r["posicion"] for r in filas], ["1", "2", "3"])
+
+
+class PruebasBaseDeDatos(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ruta = Path(self.tmp.name) / "t.db"
+        crear_bd(self.ruta)
+        self.repo = Repositorio(self.ruta)
+
+    def tearDown(self):
+        self.repo.cerrar()
+        self.tmp.cleanup()
+
+    def test_datos_iniciales(self):
+        clientes = self.repo.listar_clientes()
+        self.assertGreaterEqual(len(clientes), 50)
+        cuentas = self.repo.listar_cuentas_con_titular()
+        tipos = {c.tipo for c in cuentas}
+        self.assertEqual(tipos, {"AHORROS", "CORRIENTE"})
+        self.assertEqual(len({c.documento for c in clientes}), len(clientes))
+
+    def test_alta_baja_en_cascada(self):
+        cli = self.repo.crear_cliente("123456789", "Ana", "Prueba")
+        cu = self.repo.crear_cuenta(cli.id, "AHORROS", 1000)
+        self.repo.depositar(cu.id, 500)
+        with self.assertRaises(ErrorBanco):
+            self.repo.crear_cliente("123456789", "Otra", "Persona")      # documento repetido
+        self.assertEqual(self.repo.eliminar_cliente(cli.id), 1)
+        self.assertEqual(self.repo.cuentas_de(cli.id), [])
+        n_mov = self.repo.con.execute(
+            "SELECT COUNT(*) FROM movimientos WHERE cuenta_id = ?", (cu.id,)).fetchone()[0]
+        self.assertEqual(n_mov, 0)
+
+    def test_validaciones(self):
+        self.assertFalse(es_documento_valido("0123456"))
+        self.assertFalse(es_documento_valido("12ab56"))
+        self.assertFalse(es_documento_valido("123"))
+        with self.assertRaises(ErrorBanco):
+            self.repo.crear_cuenta(1, "AHORROZ")
+
+    def test_deposito_retiro_e_historial(self):
+        cli = self.repo.crear_cliente("987654321", "Beto", "Prueba")
+        cu = self.repo.crear_cuenta(cli.id, "CORRIENTE", 0)
+        self.assertEqual(self.repo.depositar(cu.id, 1000), 1000)
+        self.assertEqual(self.repo.retirar(cu.id, 400), 600)
+        with self.assertRaises(ErrorBanco):
+            self.repo.retirar(cu.id, 601)                                # saldo insuficiente
+        with self.assertRaises(ErrorBanco):
+            self.repo.depositar(cu.id, 0)
+        self.assertEqual(self.repo.cuentas_de(cli.id)[0].saldo, 600)
+        hist = self.repo.historial(cu.id)
+        self.assertEqual([(m.tipo, m.monto, m.saldo_resultante) for m in hist],
+                         [("RETIRO", 400, 600), ("DEPOSITO", 1000, 1000)])
+
+
+class PruebasMenu(unittest.TestCase):
+    """Ejecuta el menú real con entradas simuladas: verifica que 'n' no borra y 's' sí."""
+
+    def ejecutar(self, respuestas):
+        salida = []
+        pendientes = list(respuestas)
+
+        def entrada(prompt):
+            if not pendientes:
+                raise EOFError
+            return pendientes.pop(0)
+
+        with tempfile.TemporaryDirectory() as d:
+            ruta = Path(d) / "m.db"
+            crear_bd(ruta)
+            app = AppBanco(ruta, Path(d) / "salida", entrada=entrada, salida=salida.append)
+            doc = app.lista.cabeza.dato.documento
+            pendientes[:] = [r.replace("<DOC>", doc) for r in pendientes]
+            n0 = len(app.lista)
+            try:
+                app.ejecutar()
+            except SalirApp:
+                pass
+            n1 = len(app.lista)
+            en_bd = app.repo.contar_clientes()
+            app.cerrar()
+        return n0, n1, en_bd, "\n".join(salida)
+
+    def test_baja_respeta_el_no(self):
+        n0, n1, en_bd, _ = self.ejecutar(["4", "<DOC>", "n", "0"])
+        self.assertEqual((n1, en_bd), (n0, n0))
+
+    def test_baja_respeta_el_si(self):
+        n0, n1, en_bd, _ = self.ejecutar(["4", "<DOC>", "s", "0"])
+        self.assertEqual((n1, en_bd), (n0 - 1, n0 - 1))
+
+    def test_baja_exige_respuesta_explicita(self):
+        # una respuesta ambigua no elimina; al terminar la entrada (EOF) nada cambia
+        n0, n1, en_bd, texto = self.ejecutar(["4", "<DOC>", "quizas", ""])
+        self.assertEqual((n1, en_bd), (n0, n0))
+        self.assertIn("Respuesta no válida", texto)
+
+
+class PruebasReglasDelEnunciado(unittest.TestCase):
+    def test_sin_sort_incorporado(self):
+        """Ningún módulo del proyecto llama a sorted() ni a .sort()."""
+        for ruta in RAIZ.rglob("*.py"):
+            if "pruebas" in ruta.parts:
+                continue
+            arbol = ast.parse(ruta.read_text(encoding="utf-8"))
+            for nodo in ast.walk(arbol):
+                if isinstance(nodo, ast.Call):
+                    f = nodo.func
+                    self.assertFalse(isinstance(f, ast.Name) and f.id == "sorted",
+                                     f"sorted() en {ruta.name}:{nodo.lineno}")
+                    self.assertFalse(isinstance(f, ast.Attribute) and f.attr == "sort",
+                                     f".sort() en {ruta.name}:{nodo.lineno}")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+################################################################
+# ARCHIVO: db/sql/datos_iniciales.sql  (omitido: 60 clientes generados; se recrea con: python db/crear_bd.py --generar-sql)
+################################################################
